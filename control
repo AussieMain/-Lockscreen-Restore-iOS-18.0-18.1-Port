@@ -1,0 +1,9 @@
+Package: com.user.lsrport.ios18
+Name: Lockscreen Restore iOS 18.0-18.1 Port
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: Companion for LockScreenRestore on iOS 18.0-18.1. Repairs the hold-to-edit lock screen gesture and logs wallpaper download problems to /var/mobile/Library/LockScreenRestore/port.log
+Maintainer: you
+Author: you
+Section: Tweaks
+Depends: mobilesubstrate, firmware (>= 18.0), firmware (<< 18.2), com.aronsz26.lockscreenrestore

@@ -2,7 +2,7 @@
 
 <div align="center">
 
-<img src="icon.png" width="120" alt="LockScreenRestore 18 Icon" />
+<img src="IMG_5644.jpeg" width="120" alt="LockScreenRestore 18 Icon" />
 
 # LockScreenRestore (iOS 18 Port)
 

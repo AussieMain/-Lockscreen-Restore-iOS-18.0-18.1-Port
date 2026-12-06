@@ -21,6 +21,8 @@ Bringing the classic iOS 15 lock screen back to iOS 17–18.1.
 
 Experimental port of **LockScreenRestore** for iOS 17.0–17.3.1 & 18.0–18.1 (tested on iPhone SE 2nd gen).
 
+Please contact me in discord if you have any other problems for me to fix or/and you want to help me make this better to even test on iOS 26-27 and other (jailbreak supported) devices!
+
 ### Known Issues
 * Live hold-to-edit gesture does not work yet
 * Downloading Swirl and Orbs wallpapers does not work yet

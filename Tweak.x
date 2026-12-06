@@ -1,20 +1,17 @@
-// Lockscreen Restore iOS 18.0-18.1 Port  (companion tweak, v0.1)
+// Lockscreen Restore iOS 18.0-18.1 Port  (companion tweak, v0.2)
 //
-// 1. SpringBoard: inspects and repairs the lock screen's own press-and-hold
-//    gesture (_posterSwitcherGestureRecognizer) and logs why hold-to-edit fails.
-// 2. Preferences (Settings): logs every wallpaper download request/response
-//    to GitHub so we can see exactly why "Download Failed" happens.
-//
-// Log file: /var/mobile/Library/LockScreenRestore/port.log
-// Kill switch for the gesture repair: create an empty file
-//   /var/mobile/Documents/lsrport-no-heal
-// (logging stays on).
+// Diagnostics only. It changes no behaviour. It writes to
+//   /var/mobile/Library/LockScreenRestore/port.log
+// what LockScreenRestore is doing when
+//   1. a live wallpaper is touched and held (does the player start?),
+//   2. wallpapers are listed / downloaded from GitHub (what comes back?).
 
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
+#import <substrate.h>
 
 static NSString *const kLogPath = @"/var/mobile/Library/LockScreenRestore/port.log";
-static NSString *const kNoHealPath = @"/var/mobile/Documents/lsrport-no-heal";
 
 #pragma mark - Logging
 
@@ -57,96 +54,48 @@ static id LSRIvar(id obj, const char *name) {
     return iv ? object_getIvar(obj, iv) : nil;
 }
 
-#pragma mark - SpringBoard: hold-to-edit
+#pragma mark - Snapshot of LockScreenRestore's files
 
-@interface CSCoverSheetViewController : UIViewController
-- (void)_setupPosterSwitcherGestureRecognizer;
-@end
-
-@interface CSPosterSwitcherActivationManager : NSObject
-@end
-
-static BOOL gInspecting = NO;
-
-static void LSRInspect(UIViewController *vc, NSString *why) {
-    if (gInspecting) return;
-    gInspecting = YES;
-
-    UILongPressGestureRecognizer *g = LSRIvar(vc, "_posterSwitcherGestureRecognizer");
-    LSRLog(@"[%@] gesture=%@ gestureView=%@ enabled=%d minDuration=%.2f delegate=%@ vcView=%@ window=%@",
-           why, g, g.view, g.enabled, g.minimumPressDuration, g.delegate, vc.view, vc.view.window);
-
-    BOOL heal = ![[NSFileManager defaultManager] fileExistsAtPath:kNoHealPath];
-    if (heal) {
-        if (!g && [vc respondsToSelector:@selector(_setupPosterSwitcherGestureRecognizer)]) {
-            LSRLog(@"gesture missing, running _setupPosterSwitcherGestureRecognizer");
-            [(CSCoverSheetViewController *)vc _setupPosterSwitcherGestureRecognizer];
-            g = LSRIvar(vc, "_posterSwitcherGestureRecognizer");
+static void LSRSnapshot(NSString *tag) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *roots = @[@"/var/mobile/Library/Caches/LockScreenRestore",
+                       @"/var/mobile/Library/LockScreenRestore"];
+    for (NSString *root in roots) {
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:root isDirectory:&isDir] || !isDir) {
+            LSRLog(@"[%@] %@ does not exist", tag, root);
+            continue;
         }
-        if (g) {
-            if (!g.enabled) {
-                g.enabled = YES;
-                LSRLog(@"re-enabled gesture");
-            }
-            if (g.view != vc.view && vc.view) {
-                LSRLog(@"gesture was on %@, moving to the cover sheet view", g.view);
-                [g.view removeGestureRecognizer:g];
-                [vc.view addGestureRecognizer:g];
-            }
-            if (g.minimumPressDuration > 0.8) {
-                LSRLog(@"minimumPressDuration %.2f -> 0.5", g.minimumPressDuration);
-                g.minimumPressDuration = 0.5;
-            }
+        NSUInteger n = 0;
+        NSMutableString *out = [NSMutableString string];
+        for (NSString *rel in [fm enumeratorAtPath:root]) {
+            if ([rel isEqualToString:@"port.log"]) continue;
+            NSDictionary *a = [fm attributesOfItemAtPath:[root stringByAppendingPathComponent:rel] error:nil];
+            if ([a.fileType isEqualToString:NSFileTypeDirectory]) continue;
+            if (n < 60) [out appendFormat:@"\n    %@ (%llu bytes)", rel, a.fileSize];
+            n++;
         }
+        LSRLog(@"[%@] %@: %lu files%@", tag, root, (unsigned long)n, out);
     }
-    gInspecting = NO;
+
+    NSData *d = [NSData dataWithContentsOfFile:@"/var/mobile/Library/Caches/LockScreenRestore/tree.json"];
+    if (d) {
+        NSUInteger hn = MIN(d.length, (NSUInteger)300);
+        NSUInteger tn = MIN(d.length, (NSUInteger)160);
+        NSString *head = [[NSString alloc] initWithData:[d subdataWithRange:NSMakeRange(0, hn)]
+                                               encoding:NSUTF8StringEncoding];
+        NSString *tail = [[NSString alloc] initWithData:[d subdataWithRange:NSMakeRange(d.length - tn, tn)]
+                                               encoding:NSUTF8StringEncoding];
+        LSRLog(@"[%@] tree.json %lu bytes\n    starts: %@\n    ends: %@",
+               tag, (unsigned long)d.length, head ?: @"<not text>", tail ?: @"<not text>");
+    } else {
+        LSRLog(@"[%@] tree.json not present", tag);
+    }
 }
 
-%group SB
+#pragma mark - Network tracking (works for any NSURLSession task style)
 
-%hook CSCoverSheetViewController
-
-- (void)_setupPosterSwitcherGestureRecognizer {
-    %orig;
-    LSRInspect(self, @"setup");
-}
-
-- (void)viewDidAppear:(BOOL)animated {
-    %orig;
-    LSRInspect(self, @"viewDidAppear");
-}
-
-- (void)_handlePosterSwitcherActivation:(UILongPressGestureRecognizer *)activation {
-    LSRLog(@"activation gesture state=%ld location=%@",
-           (long)activation.state,
-           NSStringFromCGPoint([activation locationInView:activation.view]));
-    %orig;
-}
-
-%end
-
-%hook CSPosterSwitcherActivationManager
-
-- (void)activateWithHandler:(id)handler onFailure:(id)failure {
-    LSRLog(@"activation manager: activateWithHandler called");
-    %orig;
-}
-
-- (void)_failActivationWithReason:(unsigned long long)reason completion:(id)completion {
-    LSRLog(@"activation manager: FAILED reason=%llu", reason);
-    %orig;
-}
-
-- (void)_presentCoachingMessage:(unsigned long long)message {
-    LSRLog(@"activation manager: coaching message=%llu", message);
-    %orig;
-}
-
-%end
-
-%end // SB
-
-#pragma mark - Settings: download logging
+static const void *kLoggedKey = &kLoggedKey;
 
 static BOOL LSRWatchedURL(NSURL *url) {
     NSString *host = url.host.lowercaseString;
@@ -155,76 +104,146 @@ static BOOL LSRWatchedURL(NSURL *url) {
            [host isEqualToString:@"github.com"];
 }
 
-static void LSRLogResponse(NSString *tag, NSURL *url, NSURLResponse *resp, NSError *err, NSData *body) {
-    NSInteger code = -1;
-    NSString *remaining = nil, *reset = nil;
-    if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
-        NSHTTPURLResponse *h = (NSHTTPURLResponse *)resp;
-        code = h.statusCode;
-        remaining = h.allHeaderFields[@"x-ratelimit-remaining"];
-        reset = h.allHeaderFields[@"x-ratelimit-reset"];
-    }
-    NSString *snippet = @"";
-    if (body.length && code != 200) {
-        NSData *part = [body subdataWithRange:NSMakeRange(0, MIN(body.length, (NSUInteger)300))];
-        snippet = [[NSString alloc] initWithData:part encoding:NSUTF8StringEncoding] ?: @"<binary>";
-    }
-    LSRLog(@"%@ %@ -> status=%ld error=%@ rateRemaining=%@ rateReset=%@ body=%@",
-           tag, url.absoluteString, (long)code, err, remaining, reset, snippet);
+static void LSRTrackTask(NSURLSessionTask *t) {
+    NSURL *u = t.originalRequest.URL ?: t.currentRequest.URL;
+    if (!u || !LSRWatchedURL(u)) return;
+    if (objc_getAssociatedObject(t, kLoggedKey)) return;
+    objc_setAssociatedObject(t, kLoggedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    LSRLog(@"task resume %@", u.absoluteString);
+    void (^check)(NSString *) = ^(NSString *when) {
+        NSHTTPURLResponse *r = [t.response isKindOfClass:[NSHTTPURLResponse class]]
+                                   ? (NSHTTPURLResponse *)t.response : nil;
+        LSRLog(@"task %@ %@ state=%ld status=%ld error=%@ bytes=%lld/%lld rateRemaining=%@",
+               when, u.absoluteString, (long)t.state, (long)r.statusCode, t.error,
+               t.countOfBytesReceived, t.countOfBytesExpectedToReceive,
+               r.allHeaderFields[@"x-ratelimit-remaining"]);
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{ check(@"after 3s"); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC),
+                   dispatch_get_main_queue(), ^{ check(@"after 20s"); });
 }
+
+@interface __NSCFLocalSessionTask : NSURLSessionTask
+@end
 
 %group NET
 
-%hook NSURLSession
-
-- (NSURLSessionDownloadTask *)downloadTaskWithURL:(NSURL *)url
-                                completionHandler:(void (^)(NSURL *, NSURLResponse *, NSError *))handler {
-    if (!LSRWatchedURL(url) || !handler) return %orig;
-    LSRLog(@"download start %@", url.absoluteString);
-    return %orig(url, ^(NSURL *location, NSURLResponse *resp, NSError *err) {
-        NSData *body = nil;
-        if (location && [resp isKindOfClass:[NSHTTPURLResponse class]] &&
-            ((NSHTTPURLResponse *)resp).statusCode != 200) {
-            body = [NSData dataWithContentsOfURL:location];
-        }
-        LSRLogResponse(@"download done", url, resp, err, body);
-        handler(location, resp, err);
-    });
+%hook NSURLSessionTask
+- (void)resume {
+    %orig;
+    LSRTrackTask(self);
 }
+%end
 
-- (NSURLSessionDataTask *)dataTaskWithURL:(NSURL *)url
-                        completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))handler {
-    if (!LSRWatchedURL(url) || !handler) return %orig;
-    LSRLog(@"request start %@", url.absoluteString);
-    return %orig(url, ^(NSData *data, NSURLResponse *resp, NSError *err) {
-        LSRLogResponse(@"request done", url, resp, err, data);
-        handler(data, resp, err);
-    });
+%hook __NSCFLocalSessionTask
+- (void)resume {
+    %orig;
+    LSRTrackTask(self);
 }
-
-- (NSURLSessionDataTask *)dataTaskWithRequest:(NSURLRequest *)request
-                            completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))handler {
-    if (!LSRWatchedURL(request.URL) || !handler) return %orig;
-    LSRLog(@"request start %@", request.URL.absoluteString);
-    return %orig(request, ^(NSData *data, NSURLResponse *resp, NSError *err) {
-        LSRLogResponse(@"request done", request.URL, resp, err, data);
-        handler(data, resp, err);
-    });
-}
-
 %end
 
 %end // NET
+
+#pragma mark - LockScreenRestore's own live wallpaper classes
+
+static void LSRDumpClass(const char *name) {
+    Class c = objc_getClass(name);
+    if (!c) {
+        LSRLog(@"class %s NOT FOUND (LockScreenRestore not loaded in this process?)", name);
+        return;
+    }
+    NSMutableArray *methods = [NSMutableArray array];
+    unsigned int n = 0;
+    Method *ml = class_copyMethodList(c, &n);
+    for (unsigned int i = 0; i < n; i++) [methods addObject:NSStringFromSelector(method_getName(ml[i]))];
+    free(ml);
+    NSMutableArray *ivars = [NSMutableArray array];
+    Ivar *il = class_copyIvarList(c, &n);
+    for (unsigned int i = 0; i < n; i++) [ivars addObject:[NSString stringWithUTF8String:ivar_getName(il[i])]];
+    free(il);
+    LSRLog(@"class %s : %s\n    methods: %@\n    ivars: %@", name,
+           class_getName(class_getSuperclass(c)),
+           [methods componentsJoinedByString:@", "], [ivars componentsJoinedByString:@", "]);
+}
+
+static void LSRLogPlayer(id view, NSString *why) {
+    id player = LSRIvar(view, "_player");
+    id url = LSRIvar(view, "_videoURL");
+    if ([player isKindOfClass:[AVPlayer class]]) {
+        AVPlayer *p = player;
+        LSRLog(@"%@: rate=%.2f itemStatus=%ld itemError=%@ url=%@ fileExists=%d",
+               why, p.rate, (long)p.currentItem.status, p.currentItem.error, url,
+               [url isKindOfClass:[NSURL class]]
+                   ? (int)[[NSFileManager defaultManager] fileExistsAtPath:[(NSURL *)url path]] : -1);
+    } else {
+        LSRLog(@"%@: no AVPlayer yet (player=%@ url=%@)", why, player, url);
+    }
+}
+
+static void (*orig_playVideo)(id, SEL);
+static void new_playVideo(id self, SEL _cmd) {
+    LSRLog(@"playVideo called on %@", self);
+    orig_playVideo(self, _cmd);
+    LSRLogPlayer(self, @"playVideo immediately");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        LSRLogPlayer(self, @"playVideo +0.7s");
+    });
+}
+
+static void (*orig_stopVideo)(id, SEL);
+static void new_stopVideo(id self, SEL _cmd) {
+    LSRLog(@"stopVideo called");
+    orig_stopVideo(self, _cmd);
+}
+
+static void (*orig_handlePress)(id, SEL, id);
+static void new_handlePress(id self, SEL _cmd, id g) {
+    LSRLog(@"handlePress: state=%ld", [g respondsToSelector:@selector(state)] ? (long)[(UIGestureRecognizer *)g state] : -1L);
+    orig_handlePress(self, _cmd, g);
+}
+
+static void (*orig_pressed)(id, SEL, id);
+static void new_pressed(id self, SEL _cmd, id g) {
+    LSRLog(@"_pressed: state=%ld", [g respondsToSelector:@selector(state)] ? (long)[(UIGestureRecognizer *)g state] : -1L);
+    orig_pressed(self, _cmd, g);
+}
+
+static void LSRHook(const char *cls, SEL sel, IMP repl, IMP *orig) {
+    Class c = objc_getClass(cls);
+    if (!c || !class_getInstanceMethod(c, sel)) {
+        LSRLog(@"hook skipped: -[%s %@] does not exist", cls, NSStringFromSelector(sel));
+        return;
+    }
+    MSHookMessageEx(c, sel, repl, orig);
+    LSRLog(@"hooked -[%s %@]", cls, NSStringFromSelector(sel));
+}
+
+static void LSRInstallLiveHooks(void) {
+    LSRDumpClass("LSRLiveWallpaperView");
+    LSRDumpClass("LSRWallpaperPressHandler");
+    LSRHook("LSRLiveWallpaperView", @selector(playVideo), (IMP)new_playVideo, (IMP *)&orig_playVideo);
+    LSRHook("LSRLiveWallpaperView", @selector(stopVideo), (IMP)new_stopVideo, (IMP *)&orig_stopVideo);
+    LSRHook("LSRWallpaperPressHandler", @selector(handlePress:), (IMP)new_handlePress, (IMP *)&orig_handlePress);
+    LSRHook("LSRWallpaperPressHandler", @selector(_pressed:), (IMP)new_pressed, (IMP *)&orig_pressed);
+}
 
 #pragma mark - Init
 
 %ctor {
     NSString *proc = [[NSProcessInfo processInfo] processName];
-    if ([proc isEqualToString:@"SpringBoard"]) {
-        LSRLog(@"loaded in SpringBoard (iOS %@)", [[UIDevice currentDevice] systemVersion]);
-        %init(SB);
-    } else if ([proc isEqualToString:@"Preferences"]) {
-        LSRLog(@"loaded in Settings");
-        %init(NET);
-    }
+    if (![proc isEqualToString:@"SpringBoard"] && ![proc isEqualToString:@"Preferences"]) return;
+
+    LSRLog(@"v0.2 loaded in %@ (iOS %@)", proc, [[UIDevice currentDevice] systemVersion]);
+    %init(NET);
+
+    // LockScreenRestore loads after this tweak, so wait for its classes to exist.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        LSRInstallLiveHooks();
+        LSRSnapshot(@"t+3s");
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        LSRSnapshot(@"t+30s");
+    });
 }
